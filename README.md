@@ -207,18 +207,6 @@ The current polishing script performs read reassignment, majority-vote correctio
 - The `pb` setting selects the `map-pb` preset, but the current script still invokes `medaka_consensus`. A PacBio-specific polishing workflow has not yet been implemented and validated. For PacBio data, use `--skip_polish` until that workflow is added.
 - Medaka model selection depends on the read/basecaller type. For simulated or non-standard FASTQ files, confirm that Medaka can resolve a compatible model before relying on the polished output.
 
-## Known limitations under review
-
-The following issues have been identified in the current source snapshot and should be addressed before describing this version as a fully validated public release:
-
-1. **Insertion-state normalization:** `extract_snv_reads.py` can emit a base and an insertion state at the same anchor position. The current `normalize_variant_state()` in `global_variant_windowing.py` prioritizes the ordinary base and can discard the insertion state. The representation of simultaneous base substitutions and insertions needs to be made consistent across windowing, graph construction, and FASTA reconstruction.
-2. **Per-position depth indexing:** `count_frequency.py` stores pileup depths in a compact list but later indexes that list using reference coordinates when calculating indel denominators. Uncovered reference positions can therefore shift the index. A reference-length depth array indexed by genomic coordinate should be used.
-3. **Output-directory safety:** the supplied `ReVITA.sh` currently removes the directory passed to `-o` before creating it. Use a dedicated disposable output directory and do not point `-o` at a directory containing files that must be retained. This behavior should be replaced with a safer output-directory policy before public release.
-4. **Shell line endings:** save `ReVITA.sh` with Unix LF line endings before running it on Linux.
-5. **PacBio polishing:** the `pb` preset does not currently switch to a PacBio-specific polishing tool; see the platform notes above.
-
-The Python modules and the supplied polishing shell script pass syntax checks in the current review. This does not replace an end-to-end test with a representative SAM/BAM, reference FASTA, and raw-read FASTQ dataset. The Conda environment should also be resolved and tested on the target Linux system before release.
-
 ## License
 
 A license file has not yet been included in this repository. Add a `LICENSE` file before distributing the code as open-source software.
