@@ -1,0 +1,30 @@
+name: revita
+channels:
+  - conda-forge
+  - nanoporetech
+  - bioconda
+dependencies:
+  # Python runtime
+  - python=3.12
+  - numpy<2
+  - pandas
+  - scipy
+  - matplotlib
+  - biopython
+  - pysam
+  - networkx
+
+  # Python bindings / visualization
+  - python-graphviz
+  - graphviz
+  - python-edlib
+
+  # Command-line bioinformatics tools
+  - samtools
+  - htslib
+  - minimap2
+  - freebayes
+  - bcftools
+
+  # ONT consensus polishing (used by Step 13)
+  - medaka=2.2.2
