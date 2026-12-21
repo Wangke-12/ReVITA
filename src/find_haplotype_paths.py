@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import sys
 import os
-import pysam
-import networkx as nx
+import sys
 import shutil
 from collections import defaultdict
 from bisect import bisect_left, bisect_right
 
+import pysam
+import networkx as nx
+
+
 if len(sys.argv) != 6:
-    print("Usage: python find_haplotype_paths.py <graph.graphml> <dynamic_stepB_plus_diversity_results.txt> <sam/bam/cram> <reference.fasta> <out_dir>")
-    sys.exit(1)
+    raise SystemExit("Usage: python find_haplotype_paths.py <graph.graphml> <dynamic_stepB_plus_diversity_results.txt> <sam/bam/cram> <reference.fasta> <out_dir>")
 
 GRAPHML_FILE = sys.argv[1]
 STEP_B_PLUS_FILE = sys.argv[2]
@@ -21,318 +22,343 @@ OUTPUT_DIR = sys.argv[5]
 
 MIN_RESCUE_READS = 2
 MIN_RESCUE_EDGE_READS = 2
+TRIE_END = object()
 
 
-def parse_positions(pos_str):
-    if not pos_str or str(pos_str).lower() == 'none':
+def parse_positions(value):
+    if not value or str(value).lower() == "none":
         return []
-    return [int(x.strip()) for x in str(pos_str).split(',') if x.strip()]
+    return [int(item.strip()) for item in str(value).split(",") if item.strip()]
 
 
-def parse_patterns(pattern_str):
-    res = {}
-    if not pattern_str:
-        return res
-    for item in str(pattern_str).split(';'):
+def parse_patterns(value):
+    result = {}
+    if not value:
+        return result
+    for item in str(value).split(";"):
         item = item.strip()
-        if ':' not in item:
+        if ":" not in item:
             continue
-        seq, cnt = item.rsplit(':', 1)
+        pattern, count = item.rsplit(":", 1)
         try:
-            res[seq.strip()] = float(cnt.strip())
+            result[pattern.strip()] = float(count.strip())
         except ValueError:
             continue
-    return res
+    return result
 
 
-def tokenize_pattern(pat):
+def tokenize_pattern(pattern):
     tokens = []
-    i = 0
-    pat = str(pat or '').strip().upper()
-    while i < len(pat):
-        if pat[i] == '(':
-            end = pat.find(')', i)
-            if end > i:
-                tokens.append(pat[i:end + 1])
-                i = end + 1
+    pattern = str(pattern or "").strip().upper()
+    index = 0
+    while index < len(pattern):
+        if pattern[index] == "(":
+            end = pattern.find(")", index)
+            if end > index:
+                tokens.append(pattern[index:end + 1])
+                index = end + 1
             else:
-                tokens.append(pat[i])
-                i += 1
+                tokens.append(pattern[index])
+                index += 1
         else:
-            tokens.append(pat[i])
-            i += 1
+            tokens.append(pattern[index])
+            index += 1
     return tokens
-
-
-def token_is_insertion(token):
-    return token.startswith('(I') and token.endswith(')') and len(token) > 3
-
-
-def token_is_deletion(token):
-    return token.startswith('(D') and token.endswith(')') and len(token) > 3
 
 
 def check_overlap_match(pos1, seq1, pos2, seq2):
     if not pos1 or not pos2 or not seq1 or not seq2:
         return False
-    tok1 = tokenize_pattern(seq1)
-    tok2 = tokenize_pattern(seq2)
-    if len(tok1) != len(pos1) or len(tok2) != len(pos2):
+    tokens1 = tokenize_pattern(seq1)
+    tokens2 = tokenize_pattern(seq2)
+    if len(tokens1) != len(pos1) or len(tokens2) != len(pos2):
         return False
-    map1 = dict(zip(pos1, tok1))
-    map2 = dict(zip(pos2, tok2))
-    overlap = [p for p in pos1 if p in map2]
+    map1 = dict(zip(pos1, tokens1))
+    map2 = dict(zip(pos2, tokens2))
+    overlap = [pos for pos in pos1 if pos in map2]
     if not overlap:
         return False
-    for p in overlap:
-        a, b = map1[p], map2[p]
-        if a == b:
-            continue
-        return False
-    return True
+    return all(map1[pos] == map2[pos] for pos in overlap)
+
+
+def get_overlap_indices(pos1, pos2):
+    pos2_index = {pos: index for index, pos in enumerate(pos2)}
+    overlap = [pos for pos in pos1 if pos in pos2_index]
+    pos1_index = {pos: index for index, pos in enumerate(pos1)}
+    return overlap, [pos1_index[pos] for pos in overlap], [pos2_index[pos] for pos in overlap]
 
 
 def alignment_mode(path):
     lower = path.lower()
-    if lower.endswith('.sam'):
-        return 'r'
-    if lower.endswith('.cram'):
-        return 'rc'
-    return 'rb'
+    if lower.endswith(".sam"):
+        return "r"
+    if lower.endswith(".cram"):
+        return "rc"
+    return "rb"
 
 
-def build_read_states(base_calls, insertion_calls, deletion_calls):
-    read_states = defaultdict(set)
-    for pos, base in base_calls.items():
-        if base in {'A', 'C', 'G', 'T', 'N'}:
-            read_states[pos].add(base)
-    for pos, ins in insertion_calls.items():
-        if ins:
-            read_states[pos].add(ins)
-    for pos, dele in deletion_calls.items():
-        if dele:
-            read_states[pos].add(dele)
-    return read_states
+def build_window_pattern_tries(graph):
+    window_positions = {}
+    window_tries = {}
+    position_to_windows = defaultdict(set)
+    window_patterns = defaultdict(list)
+
+    for node, data in graph.nodes(data=True):
+        wid = int(data["window"])
+        positions = list(data["positions_list"])
+        window_positions[wid] = positions
+        window_patterns[wid].append((node, data["base_str"]))
+
+    for wid, positions in window_positions.items():
+        root = {}
+        for node, pattern in window_patterns[wid]:
+            tokens = tokenize_pattern(pattern)
+            if len(tokens) != len(positions) or not any(token != "-" for token in tokens):
+                continue
+            branch = root
+            for token in tokens:
+                branch = branch.setdefault(token, {})
+            branch.setdefault(TRIE_END, []).append(node)
+        window_tries[wid] = root
+        for pos in positions:
+            position_to_windows[pos].add(wid)
+
+    return window_positions, window_tries, position_to_windows
 
 
-def read_matches_graph_pattern(read_states, positions, graph_pattern):
-    graph_tokens = tokenize_pattern(graph_pattern)
-    if len(graph_tokens) != len(positions):
-        return False
-    informative = 0
-    for pos, graph_token in zip(positions, graph_tokens):
-        if graph_token == '-':
-            continue
-        informative += 1
-        observed_states = read_states.get(pos)
-        if not observed_states:
-            return False
-        if graph_token not in observed_states:
-            return False
-    return informative > 0
+def match_window_trie(read_states, positions, trie):
+    active = [trie]
+    for pos in positions:
+        observed = read_states.get(pos, ())
+        next_active = []
+        for branch in active:
+            wildcard = branch.get("-")
+            if wildcard is not None:
+                next_active.append(wildcard)
+            for state in observed:
+                child = branch.get(state)
+                if child is not None:
+                    next_active.append(child)
+        if not next_active:
+            return []
+        active = next_active
+
+    matched = []
+    for branch in active:
+        matched.extend(branch.get(TRIE_END, ()))
+    return matched
 
 
-def load_stepB_plus_library(path):
+def load_STEPB_PLUS_library(path):
     if not os.path.isfile(path):
-        raise FileNotFoundError(f"Step B+ diversity file not found: {path}")
+        raise FileNotFoundError(f"STEP B PLUS file not found: {path}")
 
-    union_lib = defaultdict(list)
+    plus_lib = defaultdict(list)
     seen = defaultdict(set)
 
-    with open(path, 'r', encoding='utf-8') as fh:
-        for raw in fh:
-            line = raw.rstrip('\n')
-            if not line.strip() or line.startswith('#'):
+    with open(path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.rstrip("\n")
+            if not line.strip() or line.startswith("#"):
                 continue
-            parts = line.split('\t')
+            parts = line.split("\t")
             if len(parts) < 9:
                 continue
             try:
                 wid = int(parts[0].strip())
             except ValueError:
                 continue
-
             positions = parse_positions(parts[6])
             patterns = parse_patterns(parts[8])
             if not positions or not patterns:
                 continue
-
-            for seq, count in patterns.items():
-                seq = str(seq).strip().upper()
-                toks = tokenize_pattern(seq)
-                if len(toks) != len(positions):
+            for sequence, count in patterns.items():
+                sequence = sequence.strip().upper()
+                if len(tokenize_pattern(sequence)) != len(positions) or sequence in seen[wid]:
                     continue
-                if seq in seen[wid]:
-                    continue
-                seen[wid].add(seq)
-                union_lib[wid].append({
-                    'seq': seq,
-                    'count': float(count),
-                    'positions': list(positions),
-                })
+                seen[wid].add(sequence)
+                plus_lib[wid].append({"seq": sequence, "count": float(count), "positions": positions})
 
-    for wid in union_lib:
-        union_lib[wid].sort(
-            key=lambda x: (-x['count'], x['seq'].count('-'), x['seq'])
-        )
-    return dict(union_lib)
+    for wid in plus_lib:
+        plus_lib[wid].sort(key=lambda item: (-item["count"], item["seq"].count("-"), item["seq"]))
+    return dict(plus_lib)
 
 
 def load_and_clean_graph(graphml_path):
-    G = nx.read_graphml(graphml_path)
-
-    for node, data in G.nodes(data=True):
+    print(f"[*] Loading global GraphML graph: {graphml_path}")
+    graph = nx.read_graphml(graphml_path)
+    for _, data in graph.nodes(data=True):
         try:
-            window = int(float(data.get('window', -1)))
+            data["window"] = int(float(data.get("window", -1)))
         except (TypeError, ValueError):
-            window = -1
-        base_str = str(data.get('base_str', '')).strip().upper()
-        positions = parse_positions(data.get('positions', ''))
-        data['window'] = window
-        data['positions_list'] = positions
-        data['base_str'] = base_str
-
-    return G
+            data["window"] = -1
+        data["base_str"] = str(data.get("base_str", "")).strip().upper()
+        data["positions_list"] = parse_positions(data.get("positions", ""))
+    print(f"[*] Original graph: nodes={graph.number_of_nodes()}, edges={graph.number_of_edges()}")
+    return graph
 
 
 def state_key(window, pattern):
     return int(window), str(pattern).strip().upper()
 
 
-def graph_state_index(G):
-    idx = {}
-    for node, data in G.nodes(data=True):
-        key = state_key(data.get('window', -1), data.get('base_str', ''))
-        if key not in idx or str(node) < str(idx[key]):
-            idx[key] = node
-    return idx
+def graph_state_index(graph):
+    index = {}
+    for node, data in graph.nodes(data=True):
+        key = state_key(data.get("window", -1), data.get("base_str", ""))
+        if key not in index or str(node) < str(index[key]):
+            index[key] = node
+    return index
 
 
 def candidate_node_id(window, pattern):
     return f"{int(window)}|{str(pattern).strip().upper()}"
 
 
-def make_validation_graph(G, union_lib):
-    V = G.copy()
-    idx = graph_state_index(V)
+def make_validation_graph(graph, plus_lib):
+    validation_graph = nx.DiGraph()
+    for node, data in graph.nodes(data=True):
+        validation_graph.add_node(node, **dict(data))
 
-    for wid in sorted(union_lib):
-        for cand in union_lib[wid]:
-            key = state_key(wid, cand['seq'])
-            if key in idx:
+    index = graph_state_index(validation_graph)
+    for wid in sorted(plus_lib):
+        for candidate in plus_lib[wid]:
+            key = state_key(wid, candidate["seq"])
+            if key in index:
                 continue
-            node_id = candidate_node_id(wid, cand['seq'])
-            if V.has_node(node_id):
-                node_id = f"UnionCandidate|{wid}|{cand['seq']}"
+            node_id = candidate_node_id(wid, candidate["seq"])
+            if validation_graph.has_node(node_id):
+                node_id = f"plusCandidate|{wid}|{candidate['seq']}"
+            validation_graph.add_node(node_id, window=int(wid), base_str=candidate["seq"], positions=",".join(map(str, candidate["positions"])), positions_list=list(candidate["positions"]), count=float(candidate["count"]), is_plus_candidate=True)
+            index[key] = node_id
 
-            V.add_node(
-                node_id,
-                window=int(wid),
-                base_str=cand['seq'],
-                positions=','.join(map(str, cand['positions'])),
-                positions_list=list(cand['positions']),
-                count=float(cand['count']),
-                is_union_candidate=True,
-            )
-            idx[key] = node_id
-
-    return V
+    return validation_graph
 
 
-def shared_read_count(node_reads, u, v):
-    return len(node_reads.get(u, set()) & node_reads.get(v, set()))
+def shared_read_count(node_reads, source, target):
+    return len(node_reads.get(source, set()) & node_reads.get(target, set()))
 
 
-def patch_graph_with_stepB_plus(G, union_lib, node_reads, min_node_reads=MIN_RESCUE_READS, min_edge_reads=MIN_RESCUE_EDGE_READS):
-    state_to_node = graph_state_index(G)
-    all_windows = sorted(
-        set(d['window'] for _, d in G.nodes(data=True))
-        | set(union_lib.keys())
-    )
+def build_exact_projection_trie(node_ids, graph, target_indices):
+    root = {}
+    for node_id in node_ids:
+        tokens = tokenize_pattern(graph.nodes[node_id]["base_str"])
+        if len(tokens) != len(graph.nodes[node_id]["positions_list"]) or any(index >= len(tokens) for index in target_indices):
+            continue
+        branch = root
+        for index in target_indices:
+            branch = branch.setdefault(tokens[index], {})
+        branch.setdefault(TRIE_END, []).append(node_id)
+    return root
+
+
+def query_exact_projection_trie(source_tokens, source_indices, trie):
+    branch = trie
+    for index in source_indices:
+        if index >= len(source_tokens):
+            return []
+        branch = branch.get(source_tokens[index])
+        if branch is None:
+            return []
+    return branch.get(TRIE_END, [])
+
+
+def patch_graph_with_stepB_PLUS(graph, plus_lib, node_reads, min_node_reads=MIN_RESCUE_READS, min_edge_reads=MIN_RESCUE_EDGE_READS):
+    print("[*] Starting Step B PLUS read-backed graph rescue")
+
+    state_to_node = graph_state_index(graph)
+    all_windows = sorted(set(data["window"] for _, data in graph.nodes(data=True)) | set(plus_lib))
     all_window_set = set(all_windows)
 
     validation_id = {}
-    for wid in sorted(union_lib):
-        for cand in union_lib[wid]:
-            key = state_key(wid, cand['seq'])
+    for wid in sorted(plus_lib):
+        for candidate in plus_lib[wid]:
+            key = state_key(wid, candidate["seq"])
             if key in state_to_node:
                 validation_id[key] = state_to_node[key]
             else:
-                cid = candidate_node_id(wid, cand['seq'])
-                if cid not in node_reads:
-                    alt = f"UnionCandidate|{wid}|{cand['seq']}"
-                    cid = alt if alt in node_reads else cid
-                validation_id[key] = cid
+                node_id = candidate_node_id(wid, candidate["seq"])
+                alternative_id = f"plusCandidate|{wid}|{candidate['seq']}"
+                if node_id not in node_reads and alternative_id in node_reads:
+                    node_id = alternative_id
+                validation_id[key] = node_id
 
-    rescue_records = []
+    nodes_by_window = defaultdict(list)
+    for node, data in graph.nodes(data=True):
+        nodes_by_window[int(data["window"])].append(node)
+    dirty_windows = set(nodes_by_window)
 
-    def nodes_in_window(window):
-        return sorted(
-            [n for n, d in G.nodes(data=True) if int(d['window']) == int(window)],
-            key=lambda n: (
-                -len(node_reads.get(n, set())),
-                str(G.nodes[n].get('base_str', '')).count('-'),
-                str(G.nodes[n].get('base_str', '')),
-                str(n),
-            )
-        )
+    def nodes_in_window(wid):
+        if wid not in nodes_by_window:
+            return []
+        if wid in dirty_windows:
+            nodes_by_window[wid].sort(key=lambda node: (-len(node_reads.get(node, set())), str(graph.nodes[node].get("base_str", "")).count("-"), str(graph.nodes[node].get("base_str", "")), str(node)))
+            dirty_windows.discard(wid)
+        return nodes_by_window[wid]
 
-    existing_edge_additions = []
-    for w in all_windows:
-        if w + 1 not in all_window_set:
+    added_edges = 0
+    for wid in all_windows:
+        if wid + 1 not in all_window_set:
             continue
-        left_nodes = nodes_in_window(w)
-        right_nodes = nodes_in_window(w + 1)
-        for u in left_nodes:
-            for v in right_nodes:
-                if G.has_edge(u, v):
+        left_nodes = nodes_in_window(wid)
+        right_nodes = nodes_in_window(wid + 1)
+        if not left_nodes or not right_nodes:
+            continue
+        left_positions = graph.nodes[left_nodes[0]]["positions_list"]
+        right_positions = graph.nodes[right_nodes[0]]["positions_list"]
+        overlap, left_indices, right_indices = get_overlap_indices(left_positions, right_positions)
+        if not overlap:
+            continue
+        target_trie = build_exact_projection_trie(right_nodes, graph, right_indices)
+        for source in left_nodes:
+            source_tokens = tokenize_pattern(graph.nodes[source]["base_str"])
+            if len(source_tokens) != len(graph.nodes[source]["positions_list"]):
+                continue
+            targets = query_exact_projection_trie(source_tokens, left_indices, target_trie)
+            for target in targets:
+                if graph.has_edge(source, target):
                     continue
-                du, dv = G.nodes[u], G.nodes[v]
-                if not check_overlap_match(du['positions_list'], du['base_str'], dv['positions_list'], dv['base_str']):
-                    continue
-                support = shared_read_count(node_reads, u, v)
+                support = shared_read_count(node_reads, source, target)
                 if support >= min_edge_reads:
-                    existing_edge_additions.append((u, v, support))
+                    graph.add_edge(source, target, rescued=True, rescue_source="STEP_B_PLUS_READ_SUPPORTED_EXISTING_EDGE", read_support=int(support))
+                    added_edges += 1
 
-    for u, v, support in existing_edge_additions:
-        if not G.has_edge(u, v):
-            G.add_edge(u, v, rescued=True, rescue_source='STEP_B_PLUS_READ_SUPPORTED_EXISTING_EDGE', read_support=int(support))
-
+    added_nodes = 0
     while True:
         progress = False
-        for wid in sorted(union_lib):
-            for cand in union_lib[wid]:
-                key = state_key(wid, cand['seq'])
+        for wid in sorted(plus_lib):
+            for candidate in plus_lib[wid]:
+                key = state_key(wid, candidate["seq"])
                 if key in state_to_node:
                     continue
 
-                cand_validation_id = validation_id.get(key, candidate_node_id(wid, cand['seq']))
-                cand_reads = node_reads.get(cand_validation_id, set())
-                if len(cand_reads) < min_node_reads:
+                validation_node = validation_id.get(key, candidate_node_id(wid, candidate["seq"]))
+                candidate_reads = node_reads.get(validation_node, set())
+                if len(candidate_reads) < min_node_reads:
                     continue
 
-                left_exists = (wid - 1) in all_window_set
-                right_exists = (wid + 1) in all_window_set
+                left_exists = wid - 1 in all_window_set
+                right_exists = wid + 1 in all_window_set
                 left_nodes = nodes_in_window(wid - 1) if left_exists else []
                 right_nodes = nodes_in_window(wid + 1) if right_exists else []
+                candidate_positions = candidate["positions"]
+                candidate_pattern = candidate["seq"]
 
-                cand_positions = cand['positions']
-                cand_pattern = cand['seq']
-
-                left_supported, right_supported = [], []
-                for u in left_nodes:
-                    du = G.nodes[u]
-                    if check_overlap_match(du['positions_list'], du['base_str'], cand_positions, cand_pattern):
-                        support = len(node_reads.get(u, set()) & cand_reads)
+                left_supported = []
+                right_supported = []
+                for node in left_nodes:
+                    data = graph.nodes[node]
+                    if check_overlap_match(data["positions_list"], data["base_str"], candidate_positions, candidate_pattern):
+                        support = len(node_reads.get(node, set()) & candidate_reads)
                         if support >= min_edge_reads:
-                            left_supported.append((u, support))
+                            left_supported.append((node, support))
 
-                for v in right_nodes:
-                    dv = G.nodes[v]
-                    if check_overlap_match(cand_positions, cand_pattern, dv['positions_list'], dv['base_str']):
-                        support = len(cand_reads & node_reads.get(v, set()))
+                for node in right_nodes:
+                    data = graph.nodes[node]
+                    if check_overlap_match(candidate_positions, candidate_pattern, data["positions_list"], data["base_str"]):
+                        support = len(candidate_reads & node_reads.get(node, set()))
                         if support >= min_edge_reads:
-                            right_supported.append((v, support))
+                            right_supported.append((node, support))
 
                 if left_exists and not left_supported:
                     continue
@@ -341,237 +367,222 @@ def patch_graph_with_stepB_plus(G, union_lib, node_reads, min_node_reads=MIN_RES
                 if not left_exists and not right_exists:
                     continue
 
-                new_vid = candidate_node_id(wid, cand_pattern)
-                if G.has_node(new_vid):
-                    new_vid = f"Rescue|{wid}|{cand_pattern}"
+                new_node = candidate_node_id(wid, candidate_pattern)
+                if graph.has_node(new_node):
+                    new_node = f"Rescue|{wid}|{candidate_pattern}"
 
-                G.add_node(
-                    new_vid, window=int(wid), base_str=cand_pattern,
-                    positions=','.join(map(str, cand_positions)), positions_list=list(cand_positions),
-                    count=float(cand['count']), ratio=0.0, coverage=0, rescued=True,
-                    rescue_level='STEP_B_PLUS_READ_BRIDGE', rescue_source='STEP_B_PLUS', read_support=int(len(cand_reads))
-                )
+                graph.add_node(new_node, window=int(wid), base_str=candidate_pattern, positions=",".join(map(str, candidate_positions)), positions_list=list(candidate_positions), count=float(candidate["count"]), ratio=0.0, coverage=0, rescued=True, rescue_level="STEP_B_PLUS_READ_BRIDGE", rescue_source="STEP_B_PLUS", read_support=int(len(candidate_reads)))
 
-                if new_vid != cand_validation_id:
-                    node_reads[new_vid] = set(cand_reads)
-                state_to_node[key] = new_vid
+                if new_node != validation_node:
+                    node_reads[new_node] = set(candidate_reads)
+                state_to_node[key] = new_node
+                nodes_by_window[wid].append(new_node)
+                dirty_windows.add(wid)
+                added_nodes += 1
                 progress = True
 
-                for u, support in left_supported:
-                    if not G.has_edge(u, new_vid):
-                        G.add_edge(u, new_vid, rescued=True, rescue_source='STEP_B_PLUS_READ_BRIDGE', read_support=int(support))
-                for v, support in right_supported:
-                    if not G.has_edge(new_vid, v):
-                        G.add_edge(new_vid, v, rescued=True, rescue_source='STEP_B_PLUS_READ_BRIDGE', read_support=int(support))
+                for source, support in left_supported:
+                    if not graph.has_edge(source, new_node):
+                        graph.add_edge(source, new_node, rescued=True, rescue_source="STEP_B_PLUS_READ_BRIDGE", read_support=int(support))
+                        added_edges += 1
+                for target, support in right_supported:
+                    if not graph.has_edge(new_node, target):
+                        graph.add_edge(new_node, target, rescued=True, rescue_source="STEP_B_PLUS_READ_BRIDGE", read_support=int(support))
+                        added_edges += 1
 
         if not progress:
             break
 
-    return G, rescue_records
+    print(f"[*] BPLUS rescue completed: added {added_nodes} nodes and {added_edges} edges.")
+    return graph
 
 
-def _graphml_safe_value(value):
-    if value is None:
-        return ""
-    if isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, (list, tuple, set)):
-        return ",".join(str(x) for x in value)
-    if isinstance(value, dict):
-        return ";".join(f"{k}={v}" for k, v in sorted(value.items(), key=lambda x: str(x[0])))
-    return str(value)
-
-
-def make_graphml_safe_copy(G):
-    H = nx.DiGraph()
-    for k, v in G.graph.items():
-        if k in {'node_default', 'edge_default'}:
-            continue
-        H.graph[k] = _graphml_safe_value(v)
-    for node, data in G.nodes(data=True):
-        safe_data = {str(k): _graphml_safe_value(v) for k, v in data.items()}
-        H.add_node(str(node), **safe_data)
-    for u, v, data in G.edges(data=True):
-        safe_data = {str(k): _graphml_safe_value(val) for k, val in data.items()}
-        H.add_edge(str(u), str(v), **safe_data)
-    return H
-
-
-def write_rescue_outputs(G, rescue_records, output_dir):
-    graph_out = os.path.join(output_dir, "rescued_graph.graphml")
-    G_graphml = make_graphml_safe_copy(G)
-    nx.write_graphml(G_graphml, graph_out)
-
-
-def parse_sam_and_map_reads(alignment_file, reference_fasta, G):
+def parse_sam_and_map_reads(alignment_file, reference_fasta, graph):
+    print("[*] Scanning alignments and extracting read-level variant evidence.")
     node_reads = defaultdict(set)
-    read_nodes = defaultdict(set)
     raw_read_profiles = {}
 
-    window_positions = {}
-    window_patterns = defaultdict(list)
-    relevant_positions = set()
-    for vid, d in G.nodes(data=True):
-        w = int(d['window'])
-        positions = list(d['positions_list'])
-        window_positions[w] = positions
-        relevant_positions.update(positions)
-        window_patterns[w].append((vid, d['base_str']))
+    window_positions, window_tries, position_to_windows = build_window_pattern_tries(graph)
+    if not position_to_windows:
+        return node_reads, raw_read_profiles
 
-    if not relevant_positions:
-        return node_reads, read_nodes, raw_read_profiles
-
-    sorted_positions = sorted(relevant_positions)
+    sorted_positions = sorted(position_to_windows)
     relevant_position_set = set(sorted_positions)
-
-    fasta = pysam.FastaFile(reference_fasta)
     mode = alignment_mode(alignment_file)
-    aln = pysam.AlignmentFile(alignment_file, mode, reference_filename=reference_fasta) if mode == 'rc' else pysam.AlignmentFile(alignment_file, mode)
 
+    with pysam.FastaFile(reference_fasta) as fasta:
+        reference_sequences = {name: fasta.fetch(name).upper() for name in fasta.references}
+
+    if mode == "rc":
+        alignment = pysam.AlignmentFile(alignment_file, mode, reference_filename=reference_fasta)
+    else:
+        alignment = pysam.AlignmentFile(alignment_file, mode)
+
+    processed = 0
     try:
-        for read in aln.fetch(until_eof=True):
+        for read in alignment.fetch(until_eof=True):
             if read.is_unmapped or read.is_secondary or read.is_supplementary or read.is_qcfail or not read.query_sequence:
                 continue
 
-            r_name = read.query_name
+            processed += 1
+            read_name = read.query_name
             sequence = read.query_sequence.upper()
-            ref_name = read.reference_name
-            if ref_name is None:
+            reference_name = read.reference_name
+            if reference_name is None:
                 continue
 
-            base_calls, insertion_calls, deletion_calls = {}, {}, {}
-            qpos = 0
-            rpos0 = int(read.reference_start)
+            read_states = defaultdict(set)
+            query_pos = 0
+            reference_pos0 = int(read.reference_start)
 
-            for op, length in read.cigartuples or ():
-                if op in {0, 7, 8}:
-                    start1 = rpos0 + 1
-                    end1 = rpos0 + length
+            for operation, length in read.cigartuples or ():
+                if operation in {0, 7, 8}:
+                    start1 = reference_pos0 + 1
+                    end1 = reference_pos0 + length
                     left = bisect_left(sorted_positions, start1)
                     right = bisect_right(sorted_positions, end1)
                     for pos in sorted_positions[left:right]:
-                        qi = qpos + (pos - start1)
-                        if 0 <= qi < len(sequence):
-                            base = sequence[qi]
-                            if base in {'A', 'C', 'G', 'T', 'N'}:
-                                base_calls[pos] = base
-                    qpos += length
-                    rpos0 += length
-                elif op == 1:
-                    ins_seq = sequence[qpos:qpos + length].upper()
-                    anchor_pos = rpos0
-                    if anchor_pos in relevant_position_set and ins_seq:
-                        insertion_calls[anchor_pos] = f"(I{ins_seq})"
-                    qpos += length
-                elif op == 2:
-                    del_start1 = rpos0 + 1
-                    try:
-                        del_seq = fasta.fetch(ref_name, rpos0, rpos0 + length).upper()
-                    except Exception:
-                        del_seq = ''
-                    if del_start1 in relevant_position_set and del_seq:
-                        deletion_calls[del_start1] = f"(D{del_seq})"
-                    rpos0 += length
-                elif op == 3:
-                    rpos0 += length
-                elif op == 4:
-                    qpos += length
-                elif op in {5, 6}:
+                        query_index = query_pos + pos - start1
+                        if 0 <= query_index < len(sequence):
+                            base = sequence[query_index]
+                            if base in {"A", "C", "G", "T", "N"}:
+                                read_states[pos].add(base)
+                    query_pos += length
+                    reference_pos0 += length
+                elif operation == 1:
+                    insertion = sequence[query_pos:query_pos + length]
+                    anchor_pos = reference_pos0
+                    if anchor_pos in relevant_position_set and insertion:
+                        read_states[anchor_pos].add(f"(I{insertion})")
+                    query_pos += length
+                elif operation == 2:
+                    deletion_start = reference_pos0 + 1
+                    if deletion_start in relevant_position_set:
+                        reference_sequence = reference_sequences.get(reference_name, "")
+                        deletion = reference_sequence[reference_pos0:reference_pos0 + length]
+                        if deletion:
+                            read_states[deletion_start].add(f"(D{deletion})")
+                    reference_pos0 += length
+                elif operation == 3:
+                    reference_pos0 += length
+                elif operation == 4:
+                    query_pos += length
+                elif operation in {5, 6}:
                     continue
                 else:
-                    qpos += length
-                    rpos0 += length
+                    query_pos += length
+                    reference_pos0 += length
 
-            read_states = build_read_states(base_calls, insertion_calls, deletion_calls)
             if not read_states:
                 continue
 
-            raw_read_profiles[r_name] = read_states
+            candidate_windows = set()
+            for pos in read_states:
+                candidate_windows.update(position_to_windows.get(pos, ()))
 
-            for wid, positions in window_positions.items():
-                for vid, graph_pattern in window_patterns[wid]:
-                    if read_matches_graph_pattern(read_states, positions, graph_pattern):
-                        node_reads[vid].add(r_name)
-                        read_nodes[r_name].add(vid)
+            matched_nodes = []
+            for wid in candidate_windows:
+                matched_nodes.extend(match_window_trie(read_states, window_positions[wid], window_tries[wid]))
+
+            if read_name in raw_read_profiles or matched_nodes:
+                raw_read_profiles[read_name] = {pos: set(states) for pos, states in read_states.items()}
+
+            for node in matched_nodes:
+                node_reads[node].add(read_name)
 
     finally:
-        aln.close()
-        fasta.close()
+        alignment.close()
 
-    return node_reads, read_nodes, raw_read_profiles
-
-
-def check_partial_read_bridge(s_reads, c_reads, last_pos, cand_pos, last_toks, cand_toks, raw_read_profiles):
-    last_map = {p: t for p, t in zip(last_pos, last_toks) if t != '-'}
-    cand_map = {p: t for p, t in zip(cand_pos, cand_toks) if t != '-'}
-
-    bridge_reads = set()
-
-    for r in c_reads:
-        profile = raw_read_profiles.get(r, {})
-        matches = 0
-        conflict = False
-        for p, t in last_map.items():
-            if p in profile:
-                if t in profile[p]:
-                    matches += 1
-                else:
-                    if t.startswith('(') or any(val.startswith('(') for val in profile[p]):
-                        continue
-                    conflict = True
-                    break
-        if not conflict and matches >= 1:
-            bridge_reads.add(r)
-
-    for r in s_reads:
-        profile = raw_read_profiles.get(r, {})
-        matches = 0
-        conflict = False
-        for p, t in cand_map.items():
-            if p in profile:
-                if t in profile[p]:
-                    matches += 1
-                else:
-                    if t.startswith('(') or any(val.startswith('(') for val in profile[p]):
-                        continue
-                    conflict = True
-                    break
-        if not conflict and matches >= 1:
-            bridge_reads.add(r)
-
-    return bridge_reads
+    print(f"[*] Alignment parsing completed: scanned {processed} primary reads; {len(raw_read_profiles)} read profiles retained.")
+    return node_reads, raw_read_profiles
 
 
-def dynamic_mitosis_multiseed_threading(G, node_reads, raw_read_profiles, min_abundance=2):
-    all_wids = sorted(list(set(d['window'] for n, d in G.nodes(data=True))))
-    wid_to_vids = defaultdict(list)
-    for n, d in G.nodes(data=True):
-        wid_to_vids[d['window']].append(n)
+def check_partial_read_bridge(source_reads, candidate_reads, last_info, candidate_info, raw_read_profiles):
+    bridge_count = 0
+
+    for read_name in candidate_reads:
+        profile = raw_read_profiles.get(read_name, {})
+        matched = 0
+        valid = True
+        for pos, token in zip(last_info["positions"], last_info["tokens"]):
+            if token == "-" or pos not in profile:
+                continue
+            if token not in profile[pos]:
+                valid = False
+                break
+            matched += 1
+        if valid and matched >= 2:
+            bridge_count += 1
+
+    for read_name in source_reads:
+        profile = raw_read_profiles.get(read_name, {})
+        matched = 0
+        valid = True
+        for pos, token in zip(candidate_info["positions"], candidate_info["tokens"]):
+            if token == "-" or pos not in profile:
+                continue
+            if token not in profile[pos]:
+                valid = False
+                break
+            matched += 1
+        if valid and matched >= 2:
+            bridge_count += 1
+
+    return bridge_count
+
+
+def dynamic_mitosis_multiseed_threading(graph, node_reads, raw_read_profiles, min_abundance=2):
+    print("[*] Starting three-priority multi-seed path inference.")
+
+    all_windows = sorted({data["window"] for _, data in graph.nodes(data=True)})
+    window_nodes = defaultdict(list)
+    node_info = {}
+
+    for node, data in graph.nodes(data=True):
+        window = int(data["window"])
+        positions = list(data.get("positions_list", []))
+        tokens = tokenize_pattern(data.get("base_str", ""))
+        node_info[node] = {
+            "positions": positions,
+            "tokens": tokens,
+            "token_map": dict(zip(positions, tokens)),
+            "position_set": set(positions),
+            "window": window,
+            "ratio": float(data.get("ratio", 0.0)),
+        }
+        window_nodes[window].append(node)
+
+    candidate_lists = {}
+    active_rank_by_window = {}
+    for wid, nodes in window_nodes.items():
+        ordered = sorted(nodes, key=lambda node: len(node_reads.get(node, set())), reverse=True)
+        candidate_lists[wid] = ordered
+        active_nodes = [node for node in ordered if node_reads.get(node, set())]
+        active_rank_by_window[wid] = {node: rank for rank, node in enumerate(active_nodes)}
 
     active_strains = []
     global_covered_reads = set()
 
-    for wid in all_wids:
-        candidates = wid_to_vids[wid]
+    for wid in all_windows:
+        candidates = candidate_lists[wid]
         if not candidates:
             continue
 
-        candidates = sorted(candidates, key=lambda x: len(node_reads.get(x, set())), reverse=True)
-
         for strain in active_strains:
-            strain['claimed_this_window'] = False
+            strain["claimed_this_window"] = False
 
         new_forks = []
 
-        for cand in candidates:
-            c_reads = node_reads.get(cand, set())
-            if len(c_reads) == 0:
+        for candidate_rank, candidate in enumerate(candidates):
+            candidate_reads = node_reads.get(candidate, set())
+            if not candidate_reads:
                 continue
 
-            cand_pos = G.nodes[cand].get('positions_list', [])
-            cand_seq = G.nodes[cand].get('base_str', '')
-            cand_toks = tokenize_pattern(cand_seq)
-            c_wid = int(G.nodes[cand]['window'])
+            candidate_info = node_info[candidate]
+            candidate_positions = candidate_info["positions"]
+            candidate_tokens = candidate_info["tokens"]
+            candidate_position_set = candidate_info["position_set"]
+            candidate_ratio = candidate_info["ratio"]
 
             best_strain = None
             best_score = -1
@@ -580,217 +591,243 @@ def dynamic_mitosis_multiseed_threading(G, node_reads, raw_read_profiles, min_ab
             best_is_soft_bridge = False
 
             for strain in active_strains:
-                last_node = strain['path'][-1]
-                s_wid = int(G.nodes[last_node]['window'])
-
-                if c_wid <= s_wid or c_wid - s_wid > 6:
-                    continue
-
-                overlap = len(strain['identity_reads'] & c_reads)
-                has_graph_edge = G.has_edge(last_node, cand)
-
-                score = 0
-                is_soft_bridge = False
-
-                if overlap > 0 or has_graph_edge:
-                    score = overlap * 2.0 + (10000 if has_graph_edge else 0) + (100 / (c_wid - s_wid))
-                else:
-                    last_pos = G.nodes[last_node].get('positions_list', [])
-                    last_toks = tokenize_pattern(G.nodes[last_node].get('base_str', ''))
-
-                    bridge_reads = check_partial_read_bridge(
-                        strain['identity_reads'], c_reads,
-                        last_pos, cand_pos, last_toks, cand_toks, raw_read_profiles
-                    )
-
-                    if len(bridge_reads) > 0:
-                        score = len(bridge_reads) * 1.0 + (50 / (c_wid - s_wid))
-                        is_soft_bridge = True
-
-                if score > best_score and score > 0:
+                overlap = len(strain["identity_reads"] & candidate_reads)
+                score = overlap * 1.0
+                has_graph_edge = bool(strain["path"] and graph.has_edge(strain["path"][-1], candidate))
+                if has_graph_edge:
+                    score += overlap * 1.5 + 10000
+                if score > best_score and (overlap > 0 or has_graph_edge):
                     best_score = score
                     best_strain = strain
                     best_overlap = overlap
                     best_has_edge = has_graph_edge
-                    best_is_soft_bridge = is_soft_bridge
+                    best_is_soft_bridge = False
 
-            min_fork_reads = max(2, int(len(best_strain['identity_reads']) * 0.002)) if best_strain else min_abundance
+            if not best_strain and active_strains:
+                best_bridge_count = 0
+                for strain in active_strains:
+                    if strain["claimed_this_window"]:
+                        continue
+                    last_node = strain["path"][-1]
+                    bridge_count = check_partial_read_bridge(strain["identity_reads"], candidate_reads, node_info[last_node], candidate_info, raw_read_profiles)
+                    if bridge_count > best_bridge_count and bridge_count >= 1:
+                        best_bridge_count = bridge_count
+                        best_strain = strain
+                        best_overlap = 0
+                        best_has_edge = True
+                        best_is_soft_bridge = True
+
+            if not best_strain and active_strains:
+                best_blind_score = float("inf")
+                for strain in active_strains:
+                    if strain["claimed_this_window"]:
+                        continue
+                    last_node = strain["path"][-1]
+                    last_info = node_info[last_node]
+                    last_window = last_info["window"]
+                    last_positions = last_info["positions"]
+                    if not last_positions or not candidate_positions:
+                        continue
+                    physical_distance = candidate_positions[0] - last_positions[-1]
+                    if physical_distance > 1500 or physical_distance < 0:
+                        continue
+
+                    conflict = False
+                    for pos in candidate_position_set & last_info["position_set"]:
+                        candidate_token = candidate_info["token_map"][pos]
+                        last_token = last_info["token_map"][pos]
+                        if candidate_token != last_token and not (candidate_token.startswith("(") or last_token.startswith("(")):
+                            conflict = True
+                            break
+                    if conflict:
+                        continue
+
+                    historical_ratios = [node_info[node]["ratio"] for node in strain["path"]]
+                    average_historical_ratio = sum(historical_ratios) / len(historical_ratios) if historical_ratios else last_info["ratio"]
+                    source_rank = active_rank_by_window.get(last_window, {}).get(last_node, 0)
+                    rank_difference = abs(source_rank - candidate_rank)
+                    source_length = len(strain["identity_reads"])
+                    candidate_length = len(candidate_reads)
+                    ratio_difference = abs(average_historical_ratio - candidate_ratio)
+                    count_ratio = max(source_length, candidate_length) / max(min(source_length, candidate_length), 1)
+
+                    if ratio_difference <= 0.10 and rank_difference <= 2 and count_ratio < 5.0:
+                        blind_score = ratio_difference * 10 + rank_difference + physical_distance * 0.001
+                        if blind_score < best_blind_score:
+                            best_blind_score = blind_score
+                            best_strain = strain
+                            best_overlap = 0
+                            best_has_edge = False
+                            best_is_soft_bridge = False
+
+            min_fork_reads = max(2, int(len(best_strain["identity_reads"]) * 0.002)) if best_strain else min_abundance
 
             if best_strain:
-                if not best_strain['claimed_this_window']:
-                    best_strain['path'].append(cand)
-                    best_strain['current_node'] = cand
-                    best_strain['claimed_this_window'] = True
-                    if best_is_soft_bridge:
-                        best_strain['identity_reads'].update(c_reads)
-
-                elif best_overlap >= min_fork_reads or best_has_edge or best_is_soft_bridge:
+                if not best_strain["claimed_this_window"]:
+                    best_strain["path"].append(candidate)
+                    best_strain["current_node"] = candidate
+                    best_strain["claimed_this_window"] = True
+                    if best_overlap == 0 or best_is_soft_bridge:
+                        best_strain["identity_reads"].update(candidate_reads)
+                elif best_overlap >= min_fork_reads or best_has_edge:
                     new_strain = {
-                        'id': len(active_strains) + len(new_forks) + 1,
-                        'path': best_strain['path'][:-1] + [cand],
-                        'identity_reads': best_strain['identity_reads'].copy(),
-                        'current_node': cand,
-                        'claimed_this_window': True
+                        "id": len(active_strains) + len(new_forks) + 1,
+                        "path": best_strain["path"][:-1] + [candidate],
+                        "identity_reads": best_strain["identity_reads"].copy(),
+                        "current_node": candidate,
+                        "claimed_this_window": True,
                     }
-                    if best_is_soft_bridge:
-                        new_strain['identity_reads'].update(c_reads)
+                    if best_overlap == 0 or best_is_soft_bridge:
+                        new_strain["identity_reads"].update(candidate_reads)
                     new_forks.append(new_strain)
             else:
-                novel_reads = c_reads - global_covered_reads
+                novel_reads = candidate_reads - global_covered_reads
                 if len(novel_reads) >= min_abundance:
-                    new_strain = {
-                        'id': len(active_strains) + len(new_forks) + 1,
-                        'path': [cand],
-                        'identity_reads': set(novel_reads),
-                        'current_node': cand,
-                        'claimed_this_window': True
-                    }
-                    new_forks.append(new_strain)
+                    new_forks.append({
+                        "id": len(active_strains) + len(new_forks) + 1,
+                        "path": [candidate],
+                        "identity_reads": set(novel_reads),
+                        "current_node": candidate,
+                        "claimed_this_window": True,
+                    })
                     global_covered_reads.update(novel_reads)
 
         for strain in active_strains:
-            if not strain['claimed_this_window']:
-                strain['current_node'] = None
+            if not strain["claimed_this_window"]:
+                strain["current_node"] = None
 
         active_strains.extend(new_forks)
 
         for strain in active_strains:
-            if not strain['current_node']:
+            if not strain["current_node"]:
                 continue
-            c_reads = node_reads.get(strain['current_node'], set())
+            candidate_reads = node_reads.get(strain["current_node"], set())
             diverged_reads = set()
             for other in active_strains:
-                if other['current_node'] and other['current_node'] != strain['current_node']:
-                    diverged_reads.update(node_reads.get(other['current_node'], set()))
-            potential_reads = strain['identity_reads'] - diverged_reads
+                if other["current_node"] and other["current_node"] != strain["current_node"]:
+                    diverged_reads.update(node_reads.get(other["current_node"], set()))
+            potential_reads = strain["identity_reads"] - diverged_reads
             if len(potential_reads) >= min_abundance:
-                strain['identity_reads'] = potential_reads
+                strain["identity_reads"] = potential_reads
+
             same_path_competitor_history = set()
             for other in active_strains:
-                if other['id'] != strain['id'] and other['current_node'] == strain['current_node']:
-                    same_path_competitor_history.update(other['identity_reads'])
-            safe_new_reads = c_reads - diverged_reads - same_path_competitor_history
-            strain['identity_reads'].update(safe_new_reads)
+                if other["id"] != strain["id"] and other["current_node"] == strain["current_node"]:
+                    same_path_competitor_history.update(other["identity_reads"])
+            safe_new_reads = candidate_reads - diverged_reads - same_path_competitor_history
+            strain["identity_reads"].update(safe_new_reads)
             global_covered_reads.update(safe_new_reads)
 
         strains_by_node = defaultdict(list)
         for strain in active_strains:
-            if strain['current_node']:
-                strains_by_node[strain['current_node']].append(strain)
+            if strain["current_node"]:
+                strains_by_node[strain["current_node"]].append(strain)
 
+        path_window_maps = {strain["id"]: {int(graph.nodes[node]["window"]): node for node in strain["path"]} for strain in active_strains}
         strains_to_remove = set()
-        for node, occupants in strains_by_node.items():
-            if len(occupants) > 1:
-                for i in range(len(occupants)):
-                    for j in range(i + 1, len(occupants)):
-                        s1 = occupants[i]
-                        s2 = occupants[j]
-                        if s1['id'] in strains_to_remove or s2['id'] in strains_to_remove:
-                            continue
 
-                        dict1 = {int(G.nodes[n]['window']): n for n in s1['path']}
-                        dict2 = {int(G.nodes[n]['window']): n for n in s2['path']}
+        for occupants in strains_by_node.values():
+            if len(occupants) <= 1:
+                continue
+            for i in range(len(occupants)):
+                for j in range(i + 1, len(occupants)):
+                    first = occupants[i]
+                    second = occupants[j]
+                    if first["id"] in strains_to_remove or second["id"] in strains_to_remove:
+                        continue
 
-                        w_intersect = set(dict1.keys()) & set(dict2.keys())
-                        overlap_len = len(w_intersect)
+                    first_path = path_window_maps[first["id"]]
+                    second_path = path_window_maps[second["id"]]
+                    intersecting_windows = first_path.keys() & second_path.keys()
+                    overlap_length = len(intersecting_windows)
+                    if overlap_length <= 0:
+                        continue
 
-                        if overlap_len > 0:
-                            diff_count = sum(1 for w in w_intersect if dict1[w] != dict2[w])
-                            len1, len2 = len(dict1), len(dict2)
-                            tail_len = min(len1, len2) - overlap_len
-                            dynamic_diff_threshold = max(4, int(overlap_len * 0.002))
-                            subset_tolerance = max(5, int(min(len1, len2) * 0.015))
-                            if diff_count <= dynamic_diff_threshold and tail_len <= subset_tolerance:
-                                if len(s1['identity_reads']) >= len(s2['identity_reads']):
-                                    s1['identity_reads'].update(s2['identity_reads'])
-                                    strains_to_remove.add(s2['id'])
-                                else:
-                                    s2['identity_reads'].update(s1['identity_reads'])
-                                    strains_to_remove.add(s1['id'])
+                    difference_count = sum(first_path[window] != second_path[window] for window in intersecting_windows)
+                    first_length = len(first_path)
+                    second_length = len(second_path)
+                    tail_length = min(first_length, second_length) - overlap_length
+                    dynamic_difference_threshold = max(4, int(overlap_length * 0.002))
+                    subset_tolerance = max(5, int(min(first_length, second_length) * 0.015))
 
-        active_strains = [s for s in active_strains if s['id'] not in strains_to_remove]
+                    if difference_count <= dynamic_difference_threshold and tail_length <= subset_tolerance:
+                        if len(first["identity_reads"]) >= len(second["identity_reads"]):
+                            first["identity_reads"].update(second["identity_reads"])
+                            strains_to_remove.add(second["id"])
+                        else:
+                            second["identity_reads"].update(first["identity_reads"])
+                            strains_to_remove.add(first["id"])
+
+        active_strains = [strain for strain in active_strains if strain["id"] not in strains_to_remove]
 
     if not active_strains:
         return []
 
-    max_path_len = max(len(s['path']) for s in active_strains)
-    max_reads = max(len(s['identity_reads']) for s in active_strains)
-
-    dynamic_length_cutoff = max_path_len * 0.02
+    max_path_length = max(len(strain["path"]) for strain in active_strains)
+    max_reads = max(len(strain["identity_reads"]) for strain in active_strains)
+    dynamic_length_cutoff = max_path_length * 0.02
     privilege_abundance = max(min_abundance, max_reads * 0.001)
     relative_abundance_cutoff = max(min_abundance, max_reads * 0.001)
 
+    print(f"[*] Global path inference completed: maximum path length={max_path_length}; maximum strain read support={max_reads}.")
+
     valid_strains = []
-    for s in active_strains:
-        path = s['path']
-        path_len = len(path)
-        reads_cnt = len(s['identity_reads'])
-
-        pass_length = (path_len >= dynamic_length_cutoff) or (reads_cnt >= privilege_abundance)
-        pass_depth = (reads_cnt / path_len >= 0.01)
-        pass_relative = (reads_cnt >= relative_abundance_cutoff)
-
+    for strain in active_strains:
+        path_length = len(strain["path"])
+        reads_count = len(strain["identity_reads"])
+        pass_length = path_length >= dynamic_length_cutoff or reads_count >= privilege_abundance
+        pass_depth = reads_count / path_length >= 0.01
+        pass_relative = reads_count >= relative_abundance_cutoff
         if pass_length and pass_depth and pass_relative:
-            valid_strains.append(s)
+            valid_strains.append(strain)
 
-    valid_strains = sorted(valid_strains, key=lambda x: len(x['identity_reads']), reverse=True)
-    return [s['path'] for s in valid_strains]
+    valid_strains.sort(key=lambda strain: len(strain["identity_reads"]), reverse=True)
+    final_paths = [strain["path"] for strain in valid_strains]
+    for rank, strain in enumerate(valid_strains, 1):
+        print(f" -> [Retained strain - No.{rank}] windows spanned: {len(strain['path'])}; strain-specific reads: {len(strain['identity_reads'])}")
+    return final_paths
 
 
 def main():
     if os.path.exists(OUTPUT_DIR):
         for filename in os.listdir(OUTPUT_DIR):
-            file_path = os.path.join(OUTPUT_DIR, filename)
+            path = os.path.join(OUTPUT_DIR, filename)
             try:
-                if os.path.isfile(file_path) or os.path.islink(file_path):
-                    os.unlink(file_path)
-                elif os.path.isdir(file_path):
-                    shutil.rmtree(file_path)
-            except Exception:
-                pass
+                if os.path.isfile(path) or os.path.islink(path):
+                    os.unlink(path)
+                elif os.path.isdir(path):
+                    shutil.rmtree(path)
+            except OSError:
+                continue
     else:
         os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-    G = load_and_clean_graph(GRAPHML_FILE)
-    union_lib = load_stepB_plus_library(STEP_B_PLUS_FILE)
+    graph = load_and_clean_graph(GRAPHML_FILE)
+    plus_lib = load_STEPB_PLUS_library(STEP_B_PLUS_FILE)
+    validation_graph = make_validation_graph(graph, plus_lib)
+    node_reads, raw_read_profiles = parse_sam_and_map_reads(ALIGNMENT_FILE, REFERENCE_FASTA, validation_graph)
+    patched_graph = patch_graph_with_stepB_PLUS(graph, plus_lib, node_reads)
+    final_paths = dynamic_mitosis_multiseed_threading(patched_graph, node_reads, raw_read_profiles, min_abundance=2)
 
-    validation_graph = make_validation_graph(G, union_lib)
-
-    node_reads, read_nodes, raw_read_profiles = parse_sam_and_map_reads(
-        ALIGNMENT_FILE, REFERENCE_FASTA, validation_graph
-    )
-
-    G_patched, rescue_records = patch_graph_with_stepB_plus(
-        G, union_lib, node_reads, min_node_reads=MIN_RESCUE_READS, min_edge_reads=MIN_RESCUE_EDGE_READS
-    )
-
-    write_rescue_outputs(G_patched, rescue_records, OUTPUT_DIR)
-
-    final_paths = dynamic_mitosis_multiseed_threading(
-        G_patched, node_reads, raw_read_profiles, min_abundance=2
-    )
-
-    for i, path in enumerate(final_paths):
-        strain_id = i + 1
-        out_file = os.path.join(OUTPUT_DIR, f"strain_{strain_id}_path.txt")
-        with open(out_file, 'w', encoding='utf-8') as fout:
-            fout.write(f"# Strain {strain_id} node path\n")
-            fout.write(f"# Node count: {len(path)}\n")
-            fout.write("Window_ID\tBase_Str\tRead_Support\n")
+    for index, path in enumerate(final_paths, 1):
+        output_file = os.path.join(OUTPUT_DIR, f"strain_{index}_path.txt")
+        with open(output_file, "w", encoding="utf-8") as handle:
+            handle.write(f"# Strain {index} node path\n# Number of nodes: {len(path)}\nWindow_ID\tBase_Str\tRead_Support\n")
             for node in path:
                 read_support = len(node_reads.get(node, set()))
-                if '|' in node:
-                    parts = node.split('|')
-                    if parts[0] in {'Rescue', 'UnionCandidate'} and len(parts) >= 3:
-                        w = parts[1]
-                        base = '|'.join(parts[2:])
+                if "|" in node:
+                    parts = node.split("|")
+                    if parts[0] in {"Rescue", "plusCandidate"} and len(parts) >= 3:
+                        window = parts[1]
+                        base = "|".join(parts[2:])
                     else:
-                        w, base = node.split('|', 1)
-                    fout.write(f"{w}\t{base}\t{read_support}\n")
+                        window, base = node.split("|", 1)
+                    handle.write(f"{window}\t{base}\t{read_support}\n")
                 else:
-                    fout.write(f"{node}\t-\t{read_support}\n")
+                    handle.write(f"{node}\t-\t{read_support}\n")
 
-    print(f"[*] Haplotype path search completed: {len(final_paths)} paths reconstructed -> {OUTPUT_DIR}")
+    print(f"[*] Assembly completed: reconstructed {len(final_paths)} strain paths.")
+    print(f"[*] Path files saved to: {OUTPUT_DIR}")
 
 
 if __name__ == "__main__":

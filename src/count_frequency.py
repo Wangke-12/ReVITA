@@ -53,11 +53,9 @@ def main():
                 for op, op_len in read.alignment.cigartuples:
                     if op == 2:
                         del_start = read.alignment.reference_start + 1
-                        ref_positions = []
                         current_pos = del_start
                         for cop, cop_len in read.alignment.cigartuples:
                             if cop == 0 or cop == 7 or cop == 8:
-                                ref_positions.extend(range(current_pos, current_pos + cop_len))
                                 current_pos += cop_len
                             elif cop == 1:
                                 current_pos += 0
@@ -89,22 +87,6 @@ def main():
             if depth > 0:
                 deletion = depth - a[index] - c[index] - g[index] - t[index]
                 f.write(f"{ref_name}\t{pos}\t{depth}\t{deletion}\t{a[index]}\t{c[index]}\t{g[index]}\t{t[index]}\n")
-
-    indel_file = file_out.replace("_acgt.txt", "_indels_detailed.txt")
-    with open(indel_file, 'w') as f_indel:
-        f_indel.write("Position\tType\tLength\tSequence\tCount\tRefBase\tTotalReads\n")
-        for pos in sorted(indels_info.keys()):
-            ref_base = ref_seq[pos - 1] if (pos - 1) < len(ref_seq) else 'N'
-            pos_index = pos - 1
-            total_reads = reads_all[pos_index] if pos_index < len(reads_all) else 0
-
-            for del_info, count in indels_info[pos]["deletions"].items():
-                del_len, del_seq = del_info.split(':', 1)
-                f_indel.write(f"{pos}\tDeletion\t{del_len}\t{del_seq}\t{count}\t{ref_base}\t{total_reads}\n")
-
-            for ins_seq, count in indels_info[pos]["insertions"].items():
-                ins_len = len(ins_seq)
-                f_indel.write(f"{pos}\tInsertion\t{ins_len}\t{ins_seq}\t{count}\t{ref_base}\t{total_reads}\n")
 
     indel_file = file_out.replace("_acgt.txt", "_indels.txt")
     with open(indel_file, 'w') as f_indel:
@@ -141,7 +123,6 @@ def main():
         total_bases = sum(reads_all)
         depth = total_bases / length
         depth_rounded = round(depth)
-        depth_f.write(f"Total_bases: {total_bases}\n")
         depth_f.write(f"Sequencing_depth: {depth_rounded}\n")
 
 

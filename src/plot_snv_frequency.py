@@ -1,14 +1,14 @@
-import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import csv
+import math
 import sys
-import os
-from matplotlib.ticker import MaxNLocator
+import numpy as np
 from scipy.signal import find_peaks
 
 if len(sys.argv) != 3:
-    print("Usage: python plot_snv_frequency.py <snv_detail.txt> <output_prefix>")
-    sys.exit(1)
+    raise SystemExit("Usage: python plot_snv_frequency.py <snv_detail.txt> <output_prefix>")
 
 snv_detail_file = sys.argv[1]
 output_prefix = sys.argv[2]
@@ -17,237 +17,83 @@ output_prefix = sys.argv[2]
 def create_overlapping_bins():
     step = 0.01
     overlap = 0.005
-    bin_width = step
-
+    bin_width = 0.01
     num_bins = int((1.0 - step) / (step - overlap)) + 1
-
     bins = []
     for i in range(num_bins):
         start = i * (step - overlap)
-        end = start + bin_width
-        if end > 1.0:
-            end = 1.0
-
+        end = min(start + bin_width, 1.0)
         bins.append((start, end))
-
         if end >= 1.0:
             break
-
     return bins
 
 
 def find_optimal_threshold(counts, bins):
-    peaks, properties = find_peaks(counts, height=5, prominence=5)
-
+    peaks, _ = find_peaks(counts, height=5, prominence=5)
     if len(peaks) > 0:
-        peak_midpoints = np.array([
-            (bins[p][0] + bins[p][1]) / 2
-            for p in peaks
-        ])
-
+        peak_midpoints = np.asarray([(bins[p][0] + bins[p][1]) / 2 for p in peaks])
         low_freq_peaks = peaks[peak_midpoints < 0.5]
-
         if len(low_freq_peaks) > 0:
-            first_low_peak = low_freq_peaks[0]
+            first_low_peak = int(low_freq_peaks[0])
             return (bins[first_low_peak][0] + bins[first_low_peak][1]) / 2
-
     low_freq_boundary = int(len(bins) * 0.5)
     low_freq_counts = counts[:low_freq_boundary]
-
     if len(low_freq_counts) > 0:
-        max_idx = np.argmax(low_freq_counts)
+        max_idx = int(np.argmax(low_freq_counts))
         return (bins[max_idx][0] + bins[max_idx][1]) / 2
-
     return 0.12
 
 
-def extract_major_variant_frequency(value):
-    if pd.isna(value):
-        return np.nan
+def load_major_variant_frequencies(path):
+    frequencies = []
+    with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+        data_lines = (line for line in handle if not line.lstrip().startswith("#"))
+        reader = csv.DictReader(data_lines, delimiter="\t")
+        if not reader.fieldnames or "Variant_Frequencies" not in reader.fieldnames:
+            raise ValueError(f"'Variant_Frequencies' column not found in {path}")
+        for row in reader:
+            value = row.get("Variant_Frequencies")
+            if value is None:
+                continue
+            value = value.strip()
+            if value in ("", "."):
+                continue
+            try:
+                frequency = float(value.split(",", 1)[0].strip())
+            except (ValueError, IndexError):
+                continue
+            if math.isfinite(frequency) and 0 <= frequency <= 1:
+                frequencies.append(frequency)
+    return np.asarray(frequencies, dtype=float)
 
-    value = str(value).strip()
 
-    if value == '' or value == '.':
-        return np.nan
-
+def calculate_indel_threshold(snv_detail_file, output_prefix):
     try:
-        first_value = value.split(',')[0].strip()
-        return float(first_value)
-    except (ValueError, IndexError):
-        return np.nan
-
-
-def plot_snv_frequency(snv_detail_file, output_prefix):
-    try:
-        df = pd.read_csv(snv_detail_file, sep='\t', comment='#')
-    except Exception as e:
-        print(f"Error reading SNV detail file: {e}")
-        return
-
-    if 'Variant_Frequencies' not in df.columns:
-        print("Error: 'Variant_Frequencies' column not found")
-        return
-
-    df['Major_Variant_Frequency'] = df['Variant_Frequencies'].apply(
-        extract_major_variant_frequency
-    )
-
-    variant_frequencies = df['Major_Variant_Frequency'].dropna().values
-
+        variant_frequencies = load_major_variant_frequencies(snv_detail_file)
+    except (OSError, ValueError, csv.Error) as exc:
+        print(f"[!] Cannot read valid SNV frequencies ({exc}); using the pipeline default threshold 0.12.")
+        variant_frequencies = np.asarray([], dtype=float)
     if len(variant_frequencies) == 0:
-        print("Error: no valid variant frequencies found")
-        return
-
-    variant_frequencies = variant_frequencies[
-        (variant_frequencies >= 0) &
-        (variant_frequencies <= 1)
-    ]
-
-    if len(variant_frequencies) == 0:
-        print("Error: no valid variant frequencies in range [0, 1]")
-        return
-
-    bins = create_overlapping_bins()
-    counts = np.zeros(len(bins))
-    bin_midpoints = []
-
-    for i, (start, end) in enumerate(bins):
-        midpoint = (start + end) / 2
-        bin_midpoints.append(midpoint)
-
-        if i == len(bins) - 1:
-            counts[i] = np.sum(
-                (variant_frequencies >= start) &
-                (variant_frequencies <= end)
-            )
-        else:
-            counts[i] = np.sum(
-                (variant_frequencies >= start) &
-                (variant_frequencies < end)
-            )
-
-    threshold = find_optimal_threshold(counts, bins)
-
-    if threshold * 1.7 >= 0.3:
-        indel_threshold = threshold
+        indel_threshold = 0.12
+        print("[!] No valid SNV variant frequencies; using the pipeline default threshold 0.12.")
     else:
-        indel_threshold = threshold * 1.7
-
+        bins = create_overlapping_bins()
+        sorted_frequencies = np.sort(variant_frequencies)
+        counts = np.zeros(len(bins), dtype=np.int64)
+        for i, (start, end) in enumerate(bins):
+            left = np.searchsorted(sorted_frequencies, start, side="left")
+            side = "right" if i == len(bins) - 1 else "left"
+            right = np.searchsorted(sorted_frequencies, end, side=side)
+            counts[i] = right - left
+        threshold = find_optimal_threshold(counts, bins)
+        indel_threshold = threshold if threshold * 1.7 >= 0.3 else threshold * 1.7
     threshold_file = f"{output_prefix}_indel_threshold.txt"
-
-    with open(threshold_file, 'w') as f:
-        f.write(f"{indel_threshold:.3f}")
-
-    plt.figure(figsize=(12, 6))
-    ax = plt.gca()
-
-    ax.plot(
-        bin_midpoints,
-        counts,
-        'b-',
-        linewidth=2,
-        marker='o',
-        markersize=5,
-        label='SNV Count',
-        zorder=3
-    )
-
-    ax.scatter(
-        bin_midpoints,
-        counts,
-        color='blue',
-        s=30,
-        zorder=4
-    )
-
-    peaks, _ = find_peaks(
-        counts,
-        height=5,
-        prominence=5
-    )
-
-    if len(peaks) > 0:
-        ax.plot(
-            np.array(bin_midpoints)[peaks],
-            np.array(counts)[peaks],
-            'rx',
-            markersize=10,
-            label='Detected Peaks',
-            zorder=5
-        )
-
-    peak_idx = np.argmin(
-        np.abs(np.array(bin_midpoints) - threshold)
-    )
-
-    ax.plot(
-        bin_midpoints[peak_idx],
-        counts[peak_idx],
-        'go',
-        markersize=10,
-        label=f'Selected Minimum Abundance ({threshold:.3f})',
-        zorder=6
-    )
-
-    ax.set_title(
-        'SNV Major Variant Frequency Distribution',
-        fontsize=14,
-        pad=20
-    )
-
-    ax.set_xlabel(
-        'Major Variant Frequency',
-        fontsize=12
-    )
-
-    ax.set_ylabel(
-        'SNV Count',
-        fontsize=12
-    )
-
-    ax.set_xticks(
-        np.arange(0, 1.05, 0.05)
-    )
-
-    ax.set_xticklabels(
-        [f"{x:.2f}" for x in np.arange(0, 1.05, 0.05)],
-        rotation=45
-    )
-
-    ax.set_xlim(0, 1.0)
-
-    ax.axvline(
-        x=indel_threshold,
-        color='g',
-        linestyle='--',
-        label=f'Indel Threshold ({indel_threshold:.3f})'
-    )
-
-    ax.legend()
-    ax.yaxis.set_major_locator(MaxNLocator(integer=True))
-    ax.grid(True, linestyle='--', alpha=0.6)
-
-    plt.tight_layout()
-
-    output_file = f"{output_prefix}_snv_frequency.png"
-
-    plt.savefig(
-        output_file,
-        dpi=300,
-        bbox_inches='tight'
-    )
-
-    plt.close()
-
-    print(
-        f"[*] SNV frequency analysis completed "
-        f"(threshold={threshold:.3f}, indel_threshold={indel_threshold:.3f}) -> "
-        f"{threshold_file}, {output_file}"
-    )
+    with open(threshold_file, "w", encoding="utf-8") as handle:
+        handle.write(f"{indel_threshold:.3f}")
+    print(f"[*] Step 4 completed: {len(variant_frequencies)} valid SNVs; indel threshold={indel_threshold:.3f}")
+    return indel_threshold
 
 
 if __name__ == "__main__":
-    plot_snv_frequency(
-        snv_detail_file,
-        output_prefix
-    )
+    calculate_indel_threshold(snv_detail_file, output_prefix)

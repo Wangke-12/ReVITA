@@ -1,186 +1,134 @@
-import sys
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
 import os
+import sys
+from itertools import chain
+
 
 if len(sys.argv) != 4:
-    print(
-        "Usage: python merge_snv_indel.py "
-        "<snv_detail.txt> "
-        "<filtered_indels.txt> "
-        "<output_file>"
-    )
-    print(
-        "Example: python merge_snv_indel.py "
-        "ReVITA_snv_detail.txt "
-        "ReVITA_filtered_indels.txt "
-        "ReVITA_snv_indel_detail.txt"
-    )
-    sys.exit(1)
+    raise SystemExit("Usage: python merge_snv_indel.py <snv_detail.txt> <filtered_indels.txt> <output_file>")
 
 snv_detail_file = sys.argv[1]
 filtered_indel_file = sys.argv[2]
 output_file = sys.argv[3]
 
 
-def load_snv_details(snv_detail_file):
-    if not os.path.exists(snv_detail_file):
-        print(f"Error: SNV detail file does not exist: {snv_detail_file}")
-        sys.exit(1)
+def load_snv_details(path):
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"SNV detail file does not exist: {path}")
 
     snv_data = {}
+    with open(path, "r", encoding="utf-8-sig") as handle:
+        header_line = handle.readline()
+        if not header_line:
+            raise ValueError(f"SNV detail file is empty: {path}")
 
-    with open(snv_detail_file, 'r') as f:
-        lines = f.readlines()
+        header = header_line.rstrip("\r\n").split("\t")
+        required = ("Position", "Ref", "Variants")
+        missing = [column for column in required if column not in header]
+        if missing:
+            raise ValueError(f"Required columns missing from {path}: {', '.join(missing)}")
 
-    if not lines:
-        print(f"Error: SNV detail file is empty: {snv_detail_file}")
-        sys.exit(1)
+        pos_idx = header.index("Position")
+        ref_idx = header.index("Ref")
+        variants_idx = header.index("Variants")
+        max_idx = max(pos_idx, ref_idx, variants_idx)
 
-    header = lines[0].strip().split('\t')
-    required_columns = ['Position', 'Ref', 'Variants']
+        for line in handle:
+            line = line.rstrip("\r\n")
+            if not line or line.startswith(("No SNV", "A small")):
+                continue
 
-    for column in required_columns:
-        if column not in header:
-            print(f"Error: Required column '{column}' not found in {snv_detail_file}")
-            sys.exit(1)
+            parts = line.split("\t")
+            if len(parts) <= max_idx:
+                continue
+            try:
+                pos = int(parts[pos_idx])
+            except ValueError:
+                continue
 
-    pos_idx = header.index('Position')
-    ref_idx = header.index('Ref')
-    variants_idx = header.index('Variants')
-
-    for line in lines[1:]:
-        line = line.strip()
-
-        if not line:
-            continue
-
-        if line.startswith("No SNV") or line.startswith("A small"):
-            continue
-
-        parts = line.split('\t')
-
-        if len(parts) <= max(pos_idx, ref_idx, variants_idx):
-            continue
-
-        try:
-            pos = int(parts[pos_idx])
-        except ValueError:
-            continue
-
-        ref = parts[ref_idx].strip().upper()
-        variants = parts[variants_idx].strip().upper()
-
-        if variants == '':
-            variants = '.'
-
-        snv_data[pos] = (ref, variants)
+            ref = parts[ref_idx].strip().upper()
+            variants = parts[variants_idx].strip().upper() or "."
+            snv_data[pos] = (ref, variants)
 
     return snv_data
 
 
-def load_indel_details(filtered_indel_file):
-    if not os.path.exists(filtered_indel_file):
-        print(f"Error: Filtered indel file does not exist: {filtered_indel_file}")
-        sys.exit(1)
+def load_indel_details(path):
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Filtered indel file does not exist: {path}")
 
     indel_data = {}
+    with open(path, "r", encoding="utf-8-sig") as handle:
+        first_line = handle.readline()
+        if not first_line:
+            return indel_data
 
-    with open(filtered_indel_file, 'r') as f:
-        lines = f.readlines()
-
-    if not lines:
-        return indel_data
-
-    header = lines[0].strip().split('\t')
-
-    if 'Position' in header and 'Type' in header and 'Sequence' in header:
-        pos_idx = header.index('Position')
-        type_idx = header.index('Type')
-        seq_idx = header.index('Sequence')
-        data_lines = lines[1:]
-    else:
-        pos_idx = 0
-        type_idx = 1
-        seq_idx = 2
-        data_lines = lines
-
-    for line in data_lines:
-        line = line.strip()
-
-        if not line:
-            continue
-
-        parts = line.split('\t')
-
-        if len(parts) <= max(pos_idx, type_idx, seq_idx):
-            continue
-
-        try:
-            pos = int(parts[pos_idx])
-        except ValueError:
-            continue
-
-        var_type = parts[type_idx].strip()
-        sequence = parts[seq_idx].strip().upper()
-
-        if not sequence:
-            continue
-
-        if var_type.lower().startswith('d'):
-            indel_string = 'D' + sequence
-        elif var_type.lower().startswith('i'):
-            indel_string = 'I' + sequence
+        header = first_line.rstrip("\r\n").split("\t")
+        if all(column in header for column in ("Position", "Type", "Sequence")):
+            pos_idx = header.index("Position")
+            type_idx = header.index("Type")
+            seq_idx = header.index("Sequence")
+            data_lines = handle
         else:
-            indel_string = var_type[:1].upper() + sequence
+            pos_idx, type_idx, seq_idx = 0, 1, 2
+            data_lines = chain((first_line,), handle)
 
-        if pos not in indel_data:
-            indel_data[pos] = []
+        max_idx = max(pos_idx, type_idx, seq_idx)
+        for line in data_lines:
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
 
-        if indel_string not in indel_data[pos]:
-            indel_data[pos].append(indel_string)
+            parts = line.split("\t")
+            if len(parts) <= max_idx:
+                continue
+            try:
+                pos = int(parts[pos_idx])
+            except ValueError:
+                continue
+
+            var_type = parts[type_idx].strip().lower()
+            sequence = parts[seq_idx].strip().upper()
+            if not sequence:
+                continue
+
+            if var_type.startswith("d"):
+                indel = "D" + sequence
+            elif var_type.startswith("i"):
+                indel = "I" + sequence
+            else:
+                indel = var_type[:1].upper() + sequence
+
+            values = indel_data.setdefault(pos, [])
+            if indel not in values:
+                values.append(indel)
 
     return indel_data
 
 
-def merge_snv_indel_details(snv_detail_file, filtered_indel_file, output_file):
-    snv_data = load_snv_details(snv_detail_file)
-    indel_data = load_indel_details(filtered_indel_file)
+def merge_snv_indel_details(snv_path, indel_path, output_path):
+    snv_data = load_snv_details(snv_path)
+    indel_data = load_indel_details(indel_path)
+    all_positions = sorted(snv_data.keys() | indel_data.keys())
 
-    all_positions = sorted(
-        set(snv_data.keys()).union(
-            set(indel_data.keys())
-        )
-    )
+    output_dir = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(output_dir, exist_ok=True)
 
-    with open(output_file, 'w') as f_out:
-        f_out.write("Position\tRef\tVariants\tIndels\n")
-
+    with open(output_path, "w", encoding="utf-8") as handle:
+        handle.write("Position\tRef\tVariants\tIndels\n")
         for pos in all_positions:
-            has_snv = pos in snv_data
-            has_indel = pos in indel_data
-
-            if has_snv and has_indel:
+            if pos in snv_data:
                 ref, variants = snv_data[pos]
-                indels = ','.join(indel_data[pos])
-                f_out.write(f"{pos}\t{ref}\t{variants}\t{indels}\n")
-            elif has_snv:
-                ref, variants = snv_data[pos]
-                f_out.write(f"{pos}\t{ref}\t{variants}\t.\n")
-            elif has_indel:
-                indels = ','.join(indel_data[pos])
-                f_out.write(f"{pos}\t-\t.\t{indels}\n")
+            else:
+                ref, variants = "-", "."
 
-    both_count = len(set(snv_data.keys()).intersection(set(indel_data.keys())))
+            indels = ",".join(indel_data[pos]) if pos in indel_data else "."
+            handle.write(f"{pos}\t{ref}\t{variants}\t{indels}\n")
 
-    print(
-        f"[*] SNV + Indel detail merge completed: "
-        f"{len(snv_data)} SNV sites, {len(indel_data)} indel sites "
-        f"({both_count} shared) -> {len(all_positions)} total sites -> {output_file}"
-    )
+    shared_count = len(snv_data.keys() & indel_data.keys())
+    print(f"[*] SNV + Indel detail merge completed: {len(snv_data)} SNV sites, {len(indel_data)} indel sites ({shared_count} shared) -> {len(all_positions)} total sites.")
 
 
-if __name__ == "__main__":
-    merge_snv_indel_details(
-        snv_detail_file,
-        filtered_indel_file,
-        output_file
-    )
+merge_snv_indel_details(snv_detail_file, filtered_indel_file, output_file)
