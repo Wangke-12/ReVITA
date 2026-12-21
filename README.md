@@ -67,4 +67,4 @@ Run `./ReVITA.sh --help` to view all variant-calling and coordinate parameters (
 
 <!-- ## Datasets
 
-<!-- Benchmark dataset descriptions and accession numbers are provided in [data/README.md](./data/README.md). --> -->
+<!-- Benchmark dataset descriptions and accession numbers are provided in [data/README.md](./data/README.md). 
