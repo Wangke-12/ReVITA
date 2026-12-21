@@ -18,9 +18,7 @@ smallest_snv=20
 only_snv=0
 s_pos=1
 e_pos=10000000000
-platform="ont"
 src_dir=""
-skip_polish=0
 
 function help_info() {
     echo "Usage: $0 -i alignment.sam/bam -r ref_genome.fasta [options]"
@@ -37,7 +35,6 @@ function help_info() {
     echo "    -o  | --out DIR:             Output directory. (default: ./result)"
     echo "    -p  | --prefix STR:          Prefix of output files. (default: ReVITA)"
     echo "    -t  | --thread INT:          Number of CPU threads. (default: 8)"
-    echo "    -pl | --platform STR:        Sequencing platform for polishing: ont | pb. (default: ont)"
     echo "    -e  | --error_rate FLOAT:    Sequencing error rate. (default: 0.1)"
     echo "    -mq | --map_qual INT:        Minimum mapping quality for reads. (default: 0)"
     echo "    -s  | --signi_level FLOAT:   Significance level for binomial tests. (default: 0.05)"
@@ -50,7 +47,6 @@ function help_info() {
     echo "    -ep | --end_pos INT:         End position on reference. (default: 10000000000)"
     echo "    --src_dir DIR:               Directory containing all .py scripts and iterative_polish_pipeline.sh."
     echo "                                 (Auto-detected: ./src -> <script_dir>/src -> <script_dir>)"
-    echo "    --skip_polish:               Skip Step 13 iterative polishing."
     echo "    -h  | --help:                Print this help message."
     echo ""
     exit 0
@@ -98,15 +94,6 @@ while [[ "$#" -gt 0 ]]; do
         -t | --thread )
             [[ "$#" -lt 2 ]] && { echo "Error: missing value for $1"; exit 1; }
             thread="$2"
-            shift 2
-            ;;
-        -pl | --platform )
-            [[ "$#" -lt 2 ]] && { echo "Error: missing value for $1"; exit 1; }
-            platform="$2"
-            if [[ "$platform" != "ont" && "$platform" != "pb" ]]; then
-                echo "Error: platform must be 'ont' or 'pb'"
-                exit 1
-            fi
             shift 2
             ;;
         -e | --error_rate )
@@ -158,10 +145,6 @@ while [[ "$#" -gt 0 ]]; do
             [[ "$#" -lt 2 ]] && { echo "Error: missing value for $1"; exit 1; }
             src_dir="$2"
             shift 2
-            ;;
-        --skip_polish )
-            skip_polish=1
-            shift 1
             ;;
         * )
             echo "Error: unknown argument '$1'"
@@ -220,7 +203,6 @@ echo "    Raw Reads FASTQ : ${file_reads:-<auto-extract from BAM>}"
 echo "    Output Dir      : ${file_path}"
 echo "    Prefix          : ${prefix}"
 echo "    Threads         : ${thread}"
-echo "    Platform        : ${platform}"
 echo "    Scripts Dir     : ${src_dir}"
 echo "========================================================================="
 
@@ -239,13 +221,13 @@ resource_log="${file_prefix}_runtime_and_resources.txt"
 PIPELINE_START_EPOCH="$(python3 -c 'import time; print(f"{time.time():.6f}")')"
 PIPELINE_START_STR="$(date '+%Y-%m-%d %H:%M:%S')"
 
-python3 - "$resource_log" "$PIPELINE_START_STR" "$file_sam" "$file_ref" "${file_reads:-<auto-extract from BAM>}" "$file_path" "$prefix" "$thread" "$platform" <<'PYEOF'
+python3 - "$resource_log" "$PIPELINE_START_STR" "$file_sam" "$file_ref" "${file_reads:-<auto-extract from BAM>}" "$file_path" "$prefix" "$thread" <<'PYEOF'
 import os
 import platform
 import socket
 import sys
 
-log_file, start_str, file_sam, file_ref, file_reads, out_dir, prefix, threads, seq_platform = sys.argv[1:10]
+log_file, start_str, file_sam, file_ref, file_reads, out_dir, prefix, threads = sys.argv[1:9]
 
 cpu_cores = os.cpu_count() or 1
 cpu_model = platform.processor() or "Unknown"
@@ -279,7 +261,6 @@ with open(log_file, "w", encoding="utf-8") as f:
     f.write(f"Available CPU Cores : {cpu_cores}\n")
     f.write(f"Allocated Threads   : {threads}\n")
     f.write(f"Total System Memory : {total_mem_gb}\n")
-    f.write(f"Sequencing Platform : {seq_platform}\n")
     f.write(f"Input Alignment     : {file_sam}\n")
     f.write(f"Reference FASTA     : {file_ref}\n")
     f.write(f"Raw Reads FASTQ     : {file_reads}\n")
@@ -557,9 +538,11 @@ run_step "Step 9b: Dynamic window pattern filtering" \
 # ==============================================================================
 echo ""
 echo ">>> [Step 10] Building global variant combination graph (build_variant_graph.py)..."
-file_graphml="${file_prefix}_graph.graphml"
+diagram_dir="${file_path}/diagram"
+mkdir -p "$diagram_dir"
+file_graphml="${diagram_dir}/${prefix}_graph.graphml"
 run_step "Step 10: Build variant graph" \
-    python3 "${src_dir}/build_variant_graph.py" "$file_dynamic_windows" "$file_prefix"
+    python3 "${src_dir}/build_variant_graph.py" "$file_dynamic_windows" "${diagram_dir}/${prefix}"
 
 # ==============================================================================
 # Step 11: Haplotype path inference on variant graph
@@ -587,18 +570,6 @@ if [[ ! -s "$file_assembled_fasta" ]]; then
     exit 1
 fi
 
-# Copy initial assembled haplotypes into the main output folder
-file_assembled_main="${file_prefix}_assembled_haplotypes.fasta"
-cp "$file_assembled_fasta" "$file_assembled_main"
-
-if [[ "$skip_polish" -eq 1 ]]; then
-    FINAL_RESULT_PATH="$file_assembled_main"
-    echo ""
-    echo "[*] --skip_polish is set. Skipping Step 13 iterative polishing."
-    echo "[*] Final assembled sequences copied to: ${file_assembled_main}"
-    exit 0
-fi
-
 # ==============================================================================
 # Step 13: Iterative read reassignment & polishing
 # ==============================================================================
@@ -616,10 +587,10 @@ fi
 
 run_step "Step 13b: Iterative polishing" \
     bash "${src_dir}/iterative_polish_pipeline.sh" \
-    "$file_assembled_fasta" "$file_reads" "$polish_dir" "$thread" "$platform"
+    "$file_assembled_fasta" "$file_reads" "$polish_dir" "$thread"
 
 final_polished_src="${polish_dir}/final_filtered_polished_strains.fasta"
-final_output="${file_prefix}_final_polished_haplotypes.fasta"
+final_output="${file_path}/ReVITA_final_haplotypes.fasta"
 
 if [[ -s "$final_polished_src" ]]; then
     cp "$final_polished_src" "$final_output"
@@ -627,7 +598,6 @@ if [[ -s "$final_polished_src" ]]; then
     echo ""
     echo "========================================================================="
     echo "[*] Full pipeline (Step 1 ~ Step 13) completed!"
-    echo "[*] Initial assembled sequences : ${file_assembled_main}"
     echo "[*] Final polished sequences    : ${final_output}"
     echo "[*] Runtime & resource report   : ${resource_log}"
     echo "========================================================================="
