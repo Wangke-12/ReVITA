@@ -65,6 +65,6 @@ Run `./ReVITA.sh --help` to view all variant-calling and coordinate parameters (
 | `<prefix>_snv_detail.txt` | Refined SNV positions, alleles, and frequencies |
 | `<prefix>_runtime_and_resources.txt` | Per-step runtime and memory usage summary |
 
-<!-- ## Datasets
+## Datasets
 
-<!-- Benchmark dataset descriptions and accession numbers are provided in [data/README.md](./data/README.md). 
+The simulated datasets and some of the real datasets used in this study are provided in the data/ directory. The remaining real datasets are available from the authors upon request via email.
